@@ -40,7 +40,7 @@ public sealed class WeakInterner<T> : IEnumerable<T>
 
     /// <summary>Creates an empty interner that uses the default equality comparer.</summary>
     public WeakInterner()
-        : this(0, null)
+        : this(0, null, null)
     {
     }
 
@@ -51,14 +51,16 @@ public sealed class WeakInterner<T> : IEnumerable<T>
     {
     }
 
-    /// <summary>Creates an empty interner that holds <paramref name="capacity"/> values before it has to grow.</summary>
-    /// <param name="capacity">The number of values to make room for.</param>
+    /// <summary>Creates an empty interner.</summary>
+    /// <param name="capacity">The number of values to make room for before the interner has to grow.</param>
     /// <param name="comparer">The comparer, or <see langword="null"/> for <see cref="EqualityComparer{T}.Default"/>.</param>
-    public WeakInterner(int capacity, IEqualityComparer<T>? comparer = null)
+    /// <param name="options">The options, or <see langword="null"/> for the defaults.</param>
+    public WeakInterner(int capacity = 0, IEqualityComparer<T>? comparer = null, InternerOptions? options = null)
     {
         ArgumentOutOfRangeException.ThrowIfNegative(capacity);
 
         _entries = new Entry[HashHelpers.CapacityFor(capacity)];
+        AllowNull = options?.AllowNull ?? false;
 
         if (typeof(T) == typeof(string) && (comparer is null || ReferenceEquals(comparer, EqualityComparer<string>.Default)))
         {
@@ -75,6 +77,12 @@ public sealed class WeakInterner<T> : IEnumerable<T>
     public IEqualityComparer<T> Comparer => _comparer;
 
     /// <summary>
+    /// Whether <see cref="Intern(T)"/> returns <see langword="null"/> for a <see langword="null"/> value instead of
+    /// throwing. Set with <see cref="InternerOptions.AllowNull"/>.
+    /// </summary>
+    public bool AllowNull { get; }
+
+    /// <summary>
     /// The number of occupied slots. This is an upper bound on the number of live values, because it includes
     /// values that were collected but whose slots have not yet been reused or pruned.
     /// </summary>
@@ -85,10 +93,20 @@ public sealed class WeakInterner<T> : IEnumerable<T>
     /// canonical instance if no equal live value is present.
     /// </summary>
     /// <param name="value">The value to intern.</param>
-    /// <returns>The canonical instance.</returns>
-    public T Intern(T value)
+    /// <returns>
+    /// The canonical instance, or <see langword="null"/> if <paramref name="value"/> is <see langword="null"/> and
+    /// <see cref="AllowNull"/> is <see langword="true"/>, in which case nothing is added.
+    /// </returns>
+    /// <exception cref="ArgumentNullException">
+    /// <paramref name="value"/> is <see langword="null"/> and <see cref="AllowNull"/> is <see langword="false"/>.
+    /// </exception>
+    [return: NotNullIfNotNull(nameof(value))]
+    public T? Intern(T? value)
     {
-        ArgumentNullException.ThrowIfNull(value);
+        if (value is null)
+        {
+            return NullArgument(nameof(value));
+        }
 
         uint hash = HashHelpers.Condition(_comparer.GetHashCode(value));
         return Find(Volatile.Read(ref _entries), value, hash) ?? AddSlow(value, hash);
@@ -97,10 +115,20 @@ public sealed class WeakInterner<T> : IEnumerable<T>
     /// <summary>Looks up the live canonical instance equal to <paramref name="equalValue"/> without adding it.</summary>
     /// <param name="equalValue">The value to look up.</param>
     /// <param name="actualValue">The canonical instance, if present.</param>
-    /// <returns><see langword="true"/> if an equal value is interned and alive.</returns>
-    public bool TryGetValue(T equalValue, [NotNullWhen(true)] out T? actualValue)
+    /// <returns>
+    /// <see langword="true"/> if an equal value is interned and alive; <see langword="false"/> if not, or if
+    /// <paramref name="equalValue"/> is <see langword="null"/> and <see cref="AllowNull"/> is <see langword="true"/>.
+    /// </returns>
+    /// <exception cref="ArgumentNullException">
+    /// <paramref name="equalValue"/> is <see langword="null"/> and <see cref="AllowNull"/> is <see langword="false"/>.
+    /// </exception>
+    public bool TryGetValue(T? equalValue, [NotNullWhen(true)] out T? actualValue)
     {
-        ArgumentNullException.ThrowIfNull(equalValue);
+        if (equalValue is null)
+        {
+            actualValue = NullArgument(nameof(equalValue));
+            return false;
+        }
 
         actualValue = Find(Volatile.Read(ref _entries), equalValue, HashHelpers.Condition(_comparer.GetHashCode(equalValue)));
         return actualValue is not null;
@@ -108,7 +136,10 @@ public sealed class WeakInterner<T> : IEnumerable<T>
 
     /// <summary>Whether a live value equal to <paramref name="value"/> is interned.</summary>
     /// <param name="value">The value to look up.</param>
-    public bool Contains(T value) => TryGetValue(value, out _);
+    /// <exception cref="ArgumentNullException">
+    /// <paramref name="value"/> is <see langword="null"/> and <see cref="AllowNull"/> is <see langword="false"/>.
+    /// </exception>
+    public bool Contains(T? value) => TryGetValue(value, out _);
 
     /// <summary>Removes every value. Threads racing with the call may still observe values interned before it.</summary>
     public void Clear()
@@ -184,6 +215,21 @@ public sealed class WeakInterner<T> : IEnumerable<T>
     IEnumerator<T> IEnumerable<T>.GetEnumerator() => GetEnumerator();
 
     IEnumerator IEnumerable.GetEnumerator() => GetEnumerator();
+
+    /// <summary>
+    /// Returns <see langword="null"/> for a <see langword="null"/> argument if <see cref="AllowNull"/> is set, and
+    /// throws otherwise. Kept out of line so the callers stay small enough to inline.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private T? NullArgument(string paramName)
+    {
+        if (!AllowNull)
+        {
+            ThrowHelper.ThrowArgumentNull(paramName);
+        }
+
+        return null;
+    }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private T? Find(Entry[] entries, T value, uint hash)

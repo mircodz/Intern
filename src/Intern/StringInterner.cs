@@ -33,17 +33,25 @@ public sealed class StringInterner : IReadOnlyCollection<string>
 
     /// <summary>Creates an empty interner.</summary>
     public StringInterner()
-        : this(0)
+        : this(0, null)
     {
     }
 
-    /// <summary>Creates an empty interner that holds <paramref name="capacity"/> strings before it has to grow.</summary>
-    /// <param name="capacity">The number of strings to make room for.</param>
-    public StringInterner(int capacity)
+    /// <summary>Creates an empty interner.</summary>
+    /// <param name="capacity">The number of strings to make room for before the interner has to grow.</param>
+    /// <param name="options">The options, or <see langword="null"/> for the defaults.</param>
+    public StringInterner(int capacity = 0, InternerOptions? options = null)
     {
         ArgumentOutOfRangeException.ThrowIfNegative(capacity);
         _table = new Table(new Entry[HashHelpers.CapacityFor(capacity)], randomized: false);
+        AllowNull = options?.AllowNull ?? false;
     }
+
+    /// <summary>
+    /// Whether <see cref="Intern(string)"/> returns <see langword="null"/> for a <see langword="null"/> string
+    /// instead of throwing. Set with <see cref="InternerOptions.AllowNull"/>.
+    /// </summary>
+    public bool AllowNull { get; }
 
     /// <summary>The number of distinct strings in the interner.</summary>
     public int Count => Volatile.Read(ref _count);
@@ -53,10 +61,20 @@ public sealed class StringInterner : IReadOnlyCollection<string>
     /// the canonical instance if no equal string is present.
     /// </summary>
     /// <param name="value">The string to intern.</param>
-    /// <returns>The canonical string.</returns>
-    public string Intern(string value)
+    /// <returns>
+    /// The canonical string, or <see langword="null"/> if <paramref name="value"/> is <see langword="null"/> and
+    /// <see cref="AllowNull"/> is <see langword="true"/>, in which case nothing is added.
+    /// </returns>
+    /// <exception cref="ArgumentNullException">
+    /// <paramref name="value"/> is <see langword="null"/> and <see cref="AllowNull"/> is <see langword="false"/>.
+    /// </exception>
+    [return: NotNullIfNotNull(nameof(value))]
+    public string? Intern(string? value)
     {
-        ArgumentNullException.ThrowIfNull(value);
+        if (value is null)
+        {
+            return NullArgument(nameof(value));
+        }
 
         Table table = Volatile.Read(ref _table);
         uint hash = StringHash.Compute(value, table.Randomized);
@@ -146,6 +164,21 @@ public sealed class StringInterner : IReadOnlyCollection<string>
 
     /// <summary>Whether the table switched to randomized hashing after detecting colliding inputs.</summary>
     internal bool IsRandomized => Volatile.Read(ref _table).Randomized;
+
+    /// <summary>
+    /// Returns <see langword="null"/> for a <see langword="null"/> argument if <see cref="AllowNull"/> is set, and
+    /// throws otherwise. Kept out of line so the callers stay small.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private string? NullArgument(string paramName)
+    {
+        if (!AllowNull)
+        {
+            ThrowHelper.ThrowArgumentNull(paramName);
+        }
+
+        return null;
+    }
 
     private string InternUtf8Pooled(ReadOnlySpan<byte> utf8)
     {
