@@ -37,7 +37,7 @@ public sealed class Interner<T> : IReadOnlyCollection<T>
 
     /// <summary>Creates an empty interner that uses the default equality comparer.</summary>
     public Interner()
-        : this(0, null)
+        : this(0, null, null)
     {
     }
 
@@ -48,14 +48,16 @@ public sealed class Interner<T> : IReadOnlyCollection<T>
     {
     }
 
-    /// <summary>Creates an empty interner that holds <paramref name="capacity"/> values before it has to grow.</summary>
-    /// <param name="capacity">The number of values to make room for.</param>
+    /// <summary>Creates an empty interner.</summary>
+    /// <param name="capacity">The number of values to make room for before the interner has to grow.</param>
     /// <param name="comparer">The comparer, or <see langword="null"/> for <see cref="EqualityComparer{T}.Default"/>.</param>
-    public Interner(int capacity, IEqualityComparer<T>? comparer = null)
+    /// <param name="options">The options, or <see langword="null"/> for the defaults.</param>
+    public Interner(int capacity = 0, IEqualityComparer<T>? comparer = null, InternerOptions? options = null)
     {
         ArgumentOutOfRangeException.ThrowIfNegative(capacity);
 
         _entries = new Entry[HashHelpers.CapacityFor(capacity)];
+        AllowNull = options?.AllowNull ?? false;
 
         if (typeof(T) == typeof(string) && (comparer is null || ReferenceEquals(comparer, EqualityComparer<string>.Default)))
         {
@@ -75,6 +77,12 @@ public sealed class Interner<T> : IReadOnlyCollection<T>
     /// <summary>The comparer that decides which values are equal.</summary>
     public IEqualityComparer<T> Comparer => _comparer ?? EqualityComparer<T>.Default;
 
+    /// <summary>
+    /// Whether <see cref="Intern(T)"/> returns <see langword="null"/> for a <see langword="null"/> value instead of
+    /// throwing. Set with <see cref="InternerOptions.AllowNull"/>.
+    /// </summary>
+    public bool AllowNull { get; }
+
     /// <summary>The number of distinct values in the interner.</summary>
     public int Count => Volatile.Read(ref _count);
 
@@ -83,12 +91,23 @@ public sealed class Interner<T> : IReadOnlyCollection<T>
     /// canonical instance if no equal value is present.
     /// </summary>
     /// <param name="value">The value to intern.</param>
-    /// <returns>The canonical instance.</returns>
+    /// <returns>
+    /// The canonical instance, or <see langword="null"/> if <paramref name="value"/> is <see langword="null"/> and
+    /// <see cref="AllowNull"/> is <see langword="true"/>, in which case nothing is added.
+    /// </returns>
+    /// <remarks>
+    /// To pass <see langword="null"/> without nullable warnings, use a nullable type argument, such as
+    /// <c>Interner&lt;string?&gt;</c>.
+    /// </remarks>
+    /// <exception cref="ArgumentNullException">
+    /// <paramref name="value"/> is <see langword="null"/> and <see cref="AllowNull"/> is <see langword="false"/>.
+    /// </exception>
+    [return: NotNullIfNotNull(nameof(value))]
     public T Intern(T value)
     {
         if (value is null)
         {
-            ThrowHelper.ThrowArgumentNull(nameof(value));
+            return NullArgument(nameof(value));
         }
 
         uint hash = Hash(value);
@@ -96,21 +115,28 @@ public sealed class Interner<T> : IReadOnlyCollection<T>
         int index = Find(entries, value, hash);
         if (index >= 0)
         {
-            return Unsafe.Add(ref MemoryMarshal.GetArrayDataReference(entries), index).Value;
+            return Unsafe.Add(ref MemoryMarshal.GetArrayDataReference(entries), index).Value!;
         }
 
-        return AddSlow(value, hash);
+        return AddSlow(value, hash)!;
     }
 
     /// <summary>Looks up the canonical instance equal to <paramref name="equalValue"/> without adding it.</summary>
     /// <param name="equalValue">The value to look up.</param>
     /// <param name="actualValue">The canonical instance, if present.</param>
-    /// <returns><see langword="true"/> if an equal value is interned.</returns>
+    /// <returns>
+    /// <see langword="true"/> if an equal value is interned; <see langword="false"/> if not, or if
+    /// <paramref name="equalValue"/> is <see langword="null"/> and <see cref="AllowNull"/> is <see langword="true"/>.
+    /// </returns>
+    /// <exception cref="ArgumentNullException">
+    /// <paramref name="equalValue"/> is <see langword="null"/> and <see cref="AllowNull"/> is <see langword="false"/>.
+    /// </exception>
     public bool TryGetValue(T equalValue, [MaybeNullWhen(false)] out T actualValue)
     {
         if (equalValue is null)
         {
-            ThrowHelper.ThrowArgumentNull(nameof(equalValue));
+            actualValue = NullArgument(nameof(equalValue));
+            return false;
         }
 
         Entry[] entries = Volatile.Read(ref _entries);
@@ -127,6 +153,9 @@ public sealed class Interner<T> : IReadOnlyCollection<T>
 
     /// <summary>Whether a value equal to <paramref name="value"/> is interned.</summary>
     /// <param name="value">The value to look up.</param>
+    /// <exception cref="ArgumentNullException">
+    /// <paramref name="value"/> is <see langword="null"/> and <see cref="AllowNull"/> is <see langword="false"/>.
+    /// </exception>
     public bool Contains(T value) => TryGetValue(value, out _);
 
     /// <summary>Removes every value. Threads racing with the call may still observe values interned before it.</summary>
@@ -181,6 +210,21 @@ public sealed class Interner<T> : IReadOnlyCollection<T>
     IEnumerator<T> IEnumerable<T>.GetEnumerator() => GetEnumerator();
 
     IEnumerator IEnumerable.GetEnumerator() => GetEnumerator();
+
+    /// <summary>
+    /// Returns <see langword="null"/> for a <see langword="null"/> argument if <see cref="AllowNull"/> is set, and
+    /// throws otherwise. Kept out of line so the callers stay small enough to inline.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private T NullArgument(string paramName)
+    {
+        if (!AllowNull)
+        {
+            ThrowHelper.ThrowArgumentNull(paramName);
+        }
+
+        return default!;
+    }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private uint Hash(T value)
